@@ -73,7 +73,7 @@ class TurnstileResolver:
         self._browser = None
         self._instance = None
 
-    def resolve(self):
+    def resolve(self, site_key=TURNSTILE_SITEKEY):
         dots = 0
         animating = True
 
@@ -103,7 +103,7 @@ class TurnstileResolver:
             stop_anim("Falha ao baixar HTML")
             return None
 
-        turnstile_div = f'<div class="cf-turnstile" data-sitekey="{TURNSTILE_SITEKEY}" data-action="login"></div>'
+        turnstile_div = f'<div class="cf-turnstile" data-sitekey="{site_key}" data-action="login"></div>'
         page_html = html_template.replace("<!-- cf turnstile -->", turnstile_div)
         url_with_slash = TURNSTILE_URL + "/"
 
@@ -212,11 +212,52 @@ class PrivacyScraper:
         except Exception:
             return None
 
-    def _apply_tokens(self, token_v1, token_v2):
+    @staticmethod
+    def _make_handoff():
+        verifier = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode()
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        return {"verifier": verifier, "challenge": challenge}
+
+    def _apply_tokens(self, token_v1, token_v2, handoff=None):
         self.token_v1 = token_v1
         self.token_v2 = token_v2
         if "__cf_bm" not in self.session.cookies.get_dict():
             self.session.get("https://privacy.com.br/", impersonate="chrome142")
+        if handoff and handoff.get("code") and handoff.get("verifier"):
+            response = self.session.post(
+                "https://privacy.com.br/strangler/Login",
+                data={
+                    "tokenV2": token_v2,
+                    "returnUrl": "/",
+                    "code": handoff["code"],
+                    "verifier": handoff["verifier"],
+                },
+                headers={
+                    "Host": "privacy.com.br",
+                    "Referer": "https://privacy.com.br/auth?route=sign-in",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "pt-BR,pt;q=0.9",
+                    "Upgrade-Insecure-Requests": "1",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Sec-Fetch-Mode": "navigate",
+                    "Sec-Fetch-Dest": "document",
+                    "Sec-Fetch-User": "?1",
+                    "Sec-CH-UA": '"Chromium";v="158", "Not.A/Brand";v="24", "Brave";v="158"',
+                    "Sec-CH-UA-Mobile": "?0",
+                    "Sec-CH-UA-Platform": '"Windows"',
+                    "Origin": "https://privacy.com.br",
+                },
+                allow_redirects=False,
+                impersonate="chrome142"
+            )
+            location = response.headers.get("location") or ""
+            if (
+                response.status_code in (200, 302, 303)
+                and "error=" not in location
+                and self.session.cookies.get_dict().get("privacy_jwt")
+            ):
+                return True
         response = self.session.get(
             "https://privacy.com.br/strangler/Authorize",
             params={"TokenV2": token_v2, "ReturnUrl": "/"},
@@ -232,15 +273,30 @@ class PrivacyScraper:
         )
         return response.status_code == 200
 
-    def _response_needs_captcha(self, response):
+    def _parse_turnstile_challenge(self, response):
         try:
             data = response.json()
         except Exception:
-            return False
-        blob = json.dumps(data).lower()
-        return "captcha" in blob or "turnstile" in blob
+            return None
+        if not isinstance(data, dict):
+            return None
+        error_key = data.get("ErrorKey") or data.get("errorKey")
+        known = ("TURNSTILE_TOKEN_REQUIRED", "TURNSTILE_CHANGE_MODE")
+        if error_key not in known:
+            blob = json.dumps(data).lower()
+            if "captcha" not in blob and "turnstile" not in blob:
+                return None
+        site_key = data.get("SiteKey") or data.get("siteKey") or TURNSTILE_SITEKEY
+        mode = (data.get("NextMode") or data.get("nextMode")
+                or data.get("Mode") or data.get("mode") or "invisible")
+        challenge_id = data.get("ChallengeId") or data.get("challengeId")
+        return {
+            "site_key": site_key,
+            "mode": mode,
+            "challenge_id": challenge_id if isinstance(challenge_id, str) else None,
+        }
 
-    def _do_login_request(self, turnstile_token=None):
+    def _do_login_request(self, handoff, turnstile=None):
         if "__cf_bm" not in self.session.cookies.get_dict():
             self.session.get("https://privacy.com.br/", impersonate="chrome142")
 
@@ -252,14 +308,18 @@ class PrivacyScraper:
             "CanReceiveEmail": True,
             "ProfileName": "",
             "ClientSignals": {
-                "Screen": "1920x1080@1",
-                "WebglVendor": "Google Inc. (Google)",
-                "WebglRenderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"
+                "Screen": "1680x1050@1",
+                "WebglVendor": "Brave",
+                "WebglRenderer": "Brave"
             }
         }
-        if turnstile_token:
-            payload["TurnstileToken"] = turnstile_token
-            payload["TurnstileMode"] = "invisible"
+        if turnstile:
+            payload["TurnstileToken"] = turnstile.get("token")
+            payload["TurnstileMode"] = turnstile.get("mode") or "invisible"
+            payload["TurnstileClient"] = {
+                "ChallengeId": turnstile.get("challenge_id"),
+                "SolveMs": turnstile.get("solve_ms"),
+            }
 
         response = self.session.post(
             "https://service.privacy.com.br/auth/identity/login",
@@ -272,8 +332,8 @@ class PrivacyScraper:
                 'Pragma': 'no-cache',
                 'Priority': 'u=1, i',
                 'Content-Type': 'application/json',
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36',
-                'Sec-CH-UA': '"Not-A.Brand";v="99", "Chromium";v="142", "Google Chrome";v="142"',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+                'Sec-CH-UA': '"Chromium";v="158", "Not.A/Brand";v="24", "Brave";v="158"',
                 'Sec-CH-UA-Mobile': '?0',
                 'Sec-CH-UA-Platform': '"Windows"',
                 'Sec-Fetch-Site': 'same-site',
@@ -282,6 +342,7 @@ class PrivacyScraper:
                 'Sec-GPC': '1',
                 'Origin': 'https://privacy.com.br',
                 'Referer': 'https://privacy.com.br/',
+                'X-Handoff-Challenge': handoff["challenge"],
             },
             impersonate="chrome142"
         )
@@ -289,27 +350,40 @@ class PrivacyScraper:
             tokens = response.json()
             t2 = tokens.get("token")
             t1 = tokens.get("tokenV1") or t2
-            if self._apply_tokens(t1, t2):
+            handoff_code = tokens.get("handoffCode") or tokens.get("HandoffCode")
+            session_handoff = None
+            if handoff_code and handoff.get("verifier"):
+                session_handoff = {"code": handoff_code, "verifier": handoff["verifier"]}
+            if self._apply_tokens(t1, t2, session_handoff):
                 expires_at = self._decode_token_expiry(t2) or (int(time.time()) + 3600)
                 self.token_expires_at = expires_at
                 self.cache.set_token(self.email, t1, t2, expires_at)
                 return True
             return False
 
-        if self._response_needs_captcha(response):
-            return "captcha_required"
+        challenge = self._parse_turnstile_challenge(response)
+        if challenge:
+            return challenge
         return False
 
     def _login_with_captcha_fallback(self):
-        result = self._do_login_request()
+        handoff = self._make_handoff()
+        result = self._do_login_request(handoff)
         if result is True:
             return True
-        if result == "captcha_required":
+        if isinstance(result, dict):
             tqdm.write("Servidor exigiu captcha, resolvendo...")
-            turnstile_token = self.turnstile.resolve()
+            started = time.monotonic()
+            turnstile_token = self.turnstile.resolve(site_key=result.get("site_key"))
             if not turnstile_token:
                 return False
-            return self._do_login_request(turnstile_token) is True
+            turnstile = {
+                "token": turnstile_token,
+                "mode": result.get("mode") or "invisible",
+                "challenge_id": result.get("challenge_id"),
+                "solve_ms": int((time.monotonic() - started) * 1000),
+            }
+            return self._do_login_request(handoff, turnstile) is True
         return False
 
     def login(self):
@@ -362,7 +436,7 @@ class PrivacyScraper:
                 "authorization": f"Bearer {self.token_v2}",
                 "Host": "service.privacy.com.br",
                 "Accept": "application/json, text/plain, */*",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
                 "Origin": "https://privacy.com.br",
                 "Referer": "https://privacy.com.br/",
             },
@@ -379,7 +453,7 @@ class PrivacyScraper:
                 "authorization": f"Bearer {self.token_v2}",
                 "Host": "service.privacy.com.br",
                 "Accept": "application/json, text/plain, */*",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
                 "Origin": "https://privacy.com.br",
                 "Referer": "https://privacy.com.br/",
             },
@@ -396,7 +470,7 @@ class PrivacyScraper:
                 "authorization": f"Bearer {self.token_v2}",
                 "Host": "service.privacy.com.br",
                 "Accept": "application/json, text/plain, */*",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
                 "Origin": "https://privacy.com.br",
                 "Referer": "https://privacy.com.br/",
             },
@@ -414,7 +488,7 @@ class PrivacyScraper:
                 "authorization": f"Bearer {self.token_v2}",
                 "Host": "service.privacy.com.br",
                 "Accept": "application/json, text/plain, */*",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
                 "Origin": "https://privacy.com.br",
                 "Referer": "https://privacy.com.br/",
             },
@@ -452,7 +526,7 @@ class PrivacyScraper:
                 "authorization": f"Bearer {self.token_v2}",
                 "Host": "service.privacy.com.br",
                 "Accept": "application/json, text/plain, */*",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
                 "Origin": "https://privacy.com.br",
                 "Referer": "https://privacy.com.br/",
             },
@@ -470,7 +544,7 @@ class PrivacyScraper:
                 "authorization": f"Bearer {self.token_v2}",
                 "Host": "service.privacy.com.br",
                 "Accept": "application/json, text/plain, */*",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
                 "Origin": "https://privacy.com.br",
                 "Referer": "https://privacy.com.br/",
             },
@@ -503,7 +577,7 @@ class PrivacyScraper:
                 "Pragma": "no-cache",
                 "Priority": "u=1, i",
                 "Referer": "https://privacy.com.br/",
-                "Sec-CH-UA": '"Not-A.Brand";v="99", "Chromium";v="142", "Google Chrome";v="142"',
+                "Sec-CH-UA": '"Chromium";v="158", "Not.A/Brand";v="24", "Brave";v="158"',
                 "Sec-CH-UA-Mobile": "?0",
                 "Sec-CH-UA-Platform": '"Windows"',
                 "Sec-Fetch-Dest": "empty",
@@ -551,7 +625,7 @@ class MediaDownloader:
         if is_video:
             if '.mp4' in final_url:
                 headers.update({
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
                     "Sec-Fetch-Mode": "no-cors",
                     "Sec-Fetch-Dest": "video",
                     "Range": "bytes=0-"
@@ -569,8 +643,8 @@ class MediaDownloader:
                     "Host": "video.privacy.com.br",
                     "Connection": "keep-alive",
                     "sec-ch-ua-platform": '"Windows"',
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
-                    "sec-ch-ua": '"Not-A.Brand";v="99", "Chromium";v="142", "Google Chrome";v="142"',
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+                    "sec-ch-ua": '"Chromium";v="158", "Not.A/Brand";v="24", "Brave";v="158"',
                     "x-content-uri": urllib.parse.quote(content_uri_part),
                     "content": token_data['content'],
                     "sec-ch-ua-mobile": "?0",
