@@ -165,6 +165,8 @@ class TokenCache:
             return None
         if account_data.get("email") != email:
             return None
+        if not account_data.get("token_v2"):
+            return None
         if time.time() >= account_data.get("expires_at", 0) - TOKEN_REFRESH_MARGIN:
             return None
         return account_data
@@ -273,6 +275,21 @@ class PrivacyScraper:
         )
         return response.status_code == 200
 
+    def _fetch_initial_token(self):
+        response = self.session.get(
+            "https://privacy.com.br/",
+            headers={
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "pt-BR,pt;q=0.9",
+                "Referer": "https://privacy.com.br/auth?route=sign-in",
+            },
+            impersonate="chrome142"
+        )
+        if response.status_code != 200:
+            return None
+        match = re.search(r'initialToken\\?"\s*:\s*\\?"(eyJ[\w-]+\.[\w-]+\.[\w-]+)', response.text)
+        return match.group(1) if match else None
+
     def _parse_turnstile_challenge(self, response):
         try:
             data = response.json()
@@ -355,9 +372,17 @@ class PrivacyScraper:
             if handoff_code and handoff.get("verifier"):
                 session_handoff = {"code": handoff_code, "verifier": handoff["verifier"]}
             if self._apply_tokens(t1, t2, session_handoff):
-                expires_at = self._decode_token_expiry(t2) or (int(time.time()) + 3600)
+                # O login nao devolve mais o token no JSON: ele vem embutido
+                # na home (initialToken) depois do handoff criar a sessao.
+                if not self.token_v2:
+                    page_token = self._fetch_initial_token()
+                    if not page_token:
+                        return False
+                    self.token_v2 = page_token
+                    self.token_v1 = self.token_v1 or page_token
+                expires_at = self._decode_token_expiry(self.token_v2) or (int(time.time()) + 3600)
                 self.token_expires_at = expires_at
-                self.cache.set_token(self.email, t1, t2, expires_at)
+                self.cache.set_token(self.email, self.token_v1, self.token_v2, expires_at)
                 return True
             return False
 
@@ -415,17 +440,39 @@ class PrivacyScraper:
         if not self.token_v2:
             return []
 
-        response = self.session.get(
-            "https://service.privacy.com.br/profile/UserFollowing?page=0&limit=999&nickName=",
-            headers={"authorization": f"Bearer {self.token_v2}"},
-            impersonate="chrome142"
-        )
-        if response.status_code == 200:
-            return [
-                {"profileName": p["profileName"], "nickname": p.get("nickname", p["profileName"])}
-                for p in response.json()
-            ]
-        return []
+        profiles = []
+        seen = set()
+        for page in range(1, 51):
+            response = self.session.get(
+                "https://service.privacy.com.br/subscriptionmanager/subscriptions/active",
+                params={"page": page, "filter": "all", "sort": "closest"},
+                headers={
+                    "authorization": f"Bearer {self.token_v2}",
+                    "Accept": "application/json, text/plain, */*",
+                    "Accept-Language": "pt-BR",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+                    "Origin": "https://privacy.com.br",
+                    "Referer": "https://privacy.com.br/",
+                    "Sec-Fetch-Site": "same-site",
+                    "Sec-Fetch-Mode": "cors",
+                    "Sec-Fetch-Dest": "empty",
+                },
+                impersonate="chrome142"
+            )
+            if response.status_code != 200:
+                break
+            items = response.json().get("items") or []
+            new_items = 0
+            for item in items:
+                handle = (item.get("creator") or {}).get("handle")
+                if not handle or handle in seen:
+                    continue
+                seen.add(handle)
+                new_items += 1
+                profiles.append({"profileName": handle, "nickname": handle})
+            if not new_items:
+                break
+        return profiles
 
     def get_profile_posts(self, profile_name, offset=0, limit=20):
         if not self.token_v2:
@@ -1284,7 +1331,10 @@ def main():
     while True:
         print("\n=== PERFIS DISPONÍVEIS ===")
         for idx, profile in enumerate(profiles):
-            print(f"{idx + 1} - {profile['nickname']} (@{profile['profileName']})")
+            if profile['nickname'] == profile['profileName']:
+                print(f"{idx + 1} - @{profile['profileName']}")
+            else:
+                print(f"{idx + 1} - {profile['nickname']} (@{profile['profileName']})")
         print("0 - Sair")
 
         try:
